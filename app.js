@@ -393,7 +393,7 @@ async function renderPracticeHistory() {
 function getPracticeHistoryScoreName() {
   const firstPdf = selectedFolderPdfs[0];
   if (!firstPdf) return "Practice session";
-  return firstPdf.file.webkitRelativePath.split("/")[0] || firstPdf.name;
+  return firstPdf.folderName || firstPdf.name;
 }
 
 function beginPracticeHistorySession() {
@@ -497,7 +497,8 @@ let singleBuildUpTiming = false;
 let previousDisplayDurationSeconds = displayDurationSeconds;
 
 function usesSinglePracticeTiming() {
-  return practiceMode === "single-section" || practiceMode === "whole-piece";
+  return practiceMode === "single-section" || practiceMode === "whole-piece"
+    || (practiceMode === "saved-sections-selected" && tempoMethod === "build-up" && selectedSections.size === 1);
 }
 
 function updateDurationControl() {
@@ -1759,9 +1760,78 @@ singlePdfInput.addEventListener("change", () => {
   selectedSinglePdf = savedSections[Number(singlePdfInput.value)] ?? null;
   singlePdfStatus.textContent = selectedSinglePdf ? "Selected: " + selectedSinglePdf.name : "Choose a saved section";
 });
+const folderPicker = folderButton.closest(".folder-picker");
+let loadingFolder = false;
+
+async function readDroppedFolder(directory, prefix = "", files = []) {
+  const reader = directory.createReader();
+  // A directory can arrive in several batches. Only an empty batch means done.
+  while (true) {
+    const entries = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+    if (!entries.length) return files;
+    for (const entry of entries) {
+      const path = prefix + entry.name;
+      if (entry.isDirectory) {
+        await readDroppedFolder(entry, path + "/", files);
+      } else if (entry.isFile && (/\.pdf$/i.test(path) || (!prefix && /\.json$/i.test(path)))) {
+        const file = await new Promise((resolve, reject) => entry.file(resolve, reject));
+        files.push({ file, path });
+      }
+    }
+  }
+}
+
+folderPicker.addEventListener("dragover", event => {
+  event.preventDefault();
+  event.dataTransfer.dropEffect = loadingFolder ? "none" : "copy";
+  folderPicker.classList.toggle("is-dragging", !loadingFolder);
+});
+folderPicker.addEventListener("dragleave", event => {
+  if (!folderPicker.contains(event.relatedTarget)) folderPicker.classList.remove("is-dragging");
+});
+folderPicker.addEventListener("drop", async event => {
+  event.preventDefault();
+  folderPicker.classList.remove("is-dragging");
+  if (loadingFolder) return;
+  const items = Array.from(event.dataTransfer.items).filter(item => item.kind === "file");
+  const folder = items.length === 1 && items[0].webkitGetAsEntry?.();
+  if (!folder?.isDirectory) {
+    folderStatus.textContent = "Drop one score folder here or use Choose folder.";
+    return;
+  }
+  const previousStatus = folderStatus.textContent;
+  loadingFolder = true;
+  folderButton.disabled = true;
+  folderStatus.textContent = "Reading " + folder.name + "…";
+  try {
+    const files = await readDroppedFolder(folder);
+    folderStatus.textContent = previousStatus;
+    await loadScoreFolder(folder.name, files);
+  } catch {
+    folderStatus.textContent = "Could not read the folder. Check that the files are downloaded and try again.";
+  } finally {
+    loadingFolder = false;
+    folderButton.disabled = false;
+  }
+});
+
 folderButton.addEventListener("click", () => folderInput.click());
-folderInput.addEventListener("change", async () => {
-  if (!folderInput.files.length) return;
+folderInput.addEventListener("change", () => {
+  const files = Array.from(folderInput.files);
+  folderInput.value = "";
+  if (!files.length || loadingFolder) return;
+  const folderName = files[0].webkitRelativePath.split("/")[0];
+  return loadScoreFolder(folderName, files.map(file => ({
+    file, path: file.webkitRelativePath.split("/").slice(1).join("/") || file.name
+  })));
+});
+
+async function loadScoreFolder(folderName, files) {
+  const pdfs = files.filter(({ file }) => file.type === "application/pdf" || /\.pdf$/i.test(file.name));
+  if (!pdfs.length) {
+    folderStatus.textContent = "No PDFs found — choose another folder";
+    return;
+  }
   if (!confirmDiscardSection()) return;
   editorSourceItem = null;
   editorPdf = null;
@@ -1770,15 +1840,9 @@ folderInput.addEventListener("change", async () => {
   sectionNameInput.value = "";
   editorBaseline = editorSnapshot();
   sectionEditor.hidden = true;
-  const selectedFiles = [...folderInput.files];
-  selectedFolderPdfs = selectedFiles
-    .filter((file) => file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf"))
-    .map((file) => ({ file, name: file.name, path: file.webkitRelativePath.split("/").slice(1).join("/") }));
-
-  const settingsFile = selectedFiles.find((file) => {
-    const pathParts = file.webkitRelativePath.split("/");
-    return file.name === "practice-settings.json" && pathParts.length === 2;
-  });
+  selectedFolderPdfs = pdfs.map(({ file, path }) => ({ file, path, name: file.name, folderName }));
+  const rootFile = name => files.find(item => item.path === name)?.file;
+  const settingsFile = rootFile("practice-settings.json");
   let settings = null;
   if (settingsFile) {
     try {
@@ -1788,10 +1852,7 @@ folderInput.addEventListener("change", async () => {
     }
   }
   applyPracticeSettings(settings, "practice-settings.json");
-  const sectionsFile = ["score-sections.json", "practice-sections.json"]
-    .map((name) => selectedFiles.find((file) =>
-      file.name === name && file.webkitRelativePath.split("/").length === 2))
-    .find(Boolean);
+  const sectionsFile = rootFile("score-sections.json") ?? rootFile("practice-sections.json");
   savedSections = [];
   if (sectionsFile) {
     try {
@@ -1811,16 +1872,6 @@ folderInput.addEventListener("change", async () => {
   updatePracticeModeUi();
   if (totalSessionSeconds !== null && !usesSinglePracticeTiming()) await prepareSessionDurationPlan();
 
-  if (!selectedFolderPdfs.length) {
-    folderStatus.textContent = "No PDFs found — choose another folder";
-    playlist = [];
-    playlistIndex = 0;
-    clearTimeout(rotationTimer);
-    clearInterval(countdownTimer);
-    return;
-  }
-
-  const folderName = selectedFolderPdfs[0].file.webkitRelativePath.split("/")[0];
   folderStatus.textContent = selectedFolderPdfs.length + " full score PDF" + (selectedFolderPdfs.length === 1 ? "" : "s") + " from " + folderName;
   if (savedSections.length) sectionEditorStatus.textContent = savedSections.length + " saved section" + (savedSections.length === 1 ? "" : "s") + " imported from " + sectionsFile.name;
   playlist = [];
@@ -1828,7 +1879,7 @@ folderInput.addEventListener("change", async () => {
   clearTimeout(rotationTimer);
   clearInterval(countdownTimer);
   showNextPdf();
-});
+}
 clickPatternInputs.forEach((input) => {
   input.addEventListener("change", () => {
     if (!input.checked) return;
